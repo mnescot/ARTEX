@@ -73,11 +73,21 @@ const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
     "Only selectable for the openai format. The Responses API's field name is fixed as max_output_tokens.",
   ),
   ollama: t("Only selectable for the openai format. Ollama's field name is fixed as max_tokens."),
+  bedrock: "Bedrock's OpenAI-compatible endpoint supports the same output-cap field selection.",
+  "bedrock-mantle": "Bedrock Mantle's OpenAI-compatible endpoint supports the same output-cap field selection.",
 };
 // LLM profile formats. The default in the create form is "anthropic"; "ollama" is the
 // keyless local-server format (base URL defaults to http://127.0.0.1:11434/v1).
-type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "bedrock-gateway";
+type ProfileFormat =
+  | "anthropic"
+  | "openai"
+  | "openai-responses"
+  | "ollama"
+  | "bedrock-gateway"
+  | "bedrock"
+  | "bedrock-mantle";
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
+const isAWSFormat = (format: string) => format === "bedrock" || format === "bedrock-mantle";
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: t("Not sent (default)") },
   { value: "low", label: "low" },
@@ -98,7 +108,7 @@ function cooldownText(secs: number) {
 // records (with polling off no new records appear, so "healthy" = no known failure).
 type Health = { label: string; cls: string; hint?: string };
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
-  if (!p.api_key_hint && p.format !== "ollama") {
+  if (!p.api_key_hint && p.format !== "ollama" && !isAWSFormat(p.format)) {
     return {
       label: t("No Key configured"),
       cls: "border-muted-foreground/40 text-muted-foreground",
@@ -358,6 +368,8 @@ function ProfileSheet({
   const [proxy, setProxy] = React.useState("");
   const [apiKey, setApiKey] = React.useState("");
   const [keyHint, setKeyHint] = React.useState("");
+  const [awsProfile, setAWSProfile] = React.useState("");
+  const [awsRegion, setAWSRegion] = React.useState("");
   const [rps, setRps] = React.useState("0");
   const [rpm, setRpm] = React.useState("0");
   const [cw, setCw] = React.useState("0"); // context window (K tokens); 0 = default 200K
@@ -390,7 +402,9 @@ function ProfileSheet({
       profile?.format === "openai" ||
         profile?.format === "openai-responses" ||
         profile?.format === "ollama" ||
-        profile?.format === "bedrock-gateway"
+        profile?.format === "bedrock-gateway" ||
+        profile?.format === "bedrock" ||
+        profile?.format === "bedrock-mantle"
         ? profile.format
         : "anthropic",
     );
@@ -421,6 +435,8 @@ function ProfileSheet({
     setRetry(profile?.retry ?? ZERO_OVERRIDE);
     setApiKey("");
     setKeyHint(profile?.api_key_hint ?? "");
+    setAWSProfile(profile?.aws_profile ?? "");
+    setAWSRegion(profile?.aws_region ?? "");
     setModels([]);
     setModelsOpen(false);
     setModelQuery("");
@@ -477,7 +493,9 @@ function ProfileSheet({
         userAgent.trim(),
         customHeaders,
         // Test with the output-cap key the profile would actually send (OpenAI reasoning models reject max_tokens).
-        format === "openai" ? toStore(maxTokensField) : "",
+        format === "openai" || isAWSFormat(format) ? toStore(maxTokensField) : "",
+        awsProfile.trim(),
+        awsRegion.trim(),
       );
       // Show the reply too: only when the model demonstrably spoke is this the same as working inside a session.
       if (r.ok)
@@ -504,6 +522,10 @@ function ProfileSheet({
       toast.error(t("A custom endpoint needs a base URL"));
       return;
     }
+    if (isAWSFormat(format) && (!awsProfile.trim() || !awsRegion.trim())) {
+      toast.error("AWS profile and region are required");
+      return;
+    }
     if (saving) return;
     setSaving(true);
     try {
@@ -515,6 +537,8 @@ function ProfileSheet({
         base_url: baseUrl.trim(),
         proxy: proxy.trim(),
         api_key: apiKey,
+        aws_profile: isAWSFormat(format) ? awsProfile.trim() : "",
+        aws_region: isAWSFormat(format) ? awsRegion.trim() : "",
         rate_per_second: Number(rps) || 0,
         rate_per_minute: Number(rpm) || 0,
         context_window_k: Number(cw) || 0,
@@ -528,9 +552,9 @@ function ProfileSheet({
         pool_exclude: poolExclude,
         streaming,
         max_tokens: Math.max(0, Number(maxTokens) || 0),
-        // The field-name switch only matters for openai (Chat Completions); every other format falls back to the default,
+        // The field-name switch applies to OpenAI Chat Completions and the AWS providers that expose that API; every other format falls back to the default,
         // and the backend re-applies the same normalization; this just keeps the UI from sending contradictory values.
-        max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
+        max_tokens_field: format === "openai" || isAWSFormat(format) ? toStore(maxTokensField) : "",
         session_header_key: sessionHeaderKey.trim(),
         user_agent: userAgent.trim(),
         custom_headers: format === "bedrock-gateway" ? customHeaders : "",
@@ -555,14 +579,30 @@ function ProfileSheet({
   let keyPlaceholder = "sk-…";
   let keyLabel = "API Key";
   let basePlaceholder = "https://api.openai.com/v1";
+  let modelPlaceholder = "claude-opus-4-8";
+  let baseLabel = t("Base URL (optional)");
   if (format === "ollama") {
     keyPlaceholder = t("optional — a local Ollama server runs keyless");
     keyLabel = t("API Key (optional for Ollama)");
     basePlaceholder = OLLAMA_DEFAULT_BASE_URL;
+    modelPlaceholder = "llama3.2";
   } else if (format === "bedrock-gateway") {
     keyLabel = "Bearer token";
     basePlaceholder = "https://gateway.example.com/bedrock";
+    baseLabel = "Gateway base URL (required)";
     if (keyHint) keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
+  } else if (format === "bedrock") {
+    modelPlaceholder = "openai.gpt-oss-120b-1:0";
+    baseLabel = "AWS endpoint base URL (optional)";
+    basePlaceholder = awsRegion
+      ? `https://bedrock-runtime.${awsRegion}.amazonaws.com/openai/v1`
+      : "https://bedrock-runtime.<region>.amazonaws.com/openai/v1";
+  } else if (format === "bedrock-mantle") {
+    modelPlaceholder = "openai.gpt-oss-120b";
+    baseLabel = "AWS endpoint base URL (optional)";
+    basePlaceholder = awsRegion
+      ? `https://bedrock-mantle.${awsRegion}.api.aws/v1`
+      : "https://bedrock-mantle.<region>.api.aws/v1";
   } else if (keyHint) {
     keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
   }
@@ -627,6 +667,8 @@ function ProfileSheet({
                   <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
                   <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
                   <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
+                  <SelectItem value="bedrock">Amazon Bedrock (AWS SSO)</SelectItem>
+                  <SelectItem value="bedrock-mantle">Bedrock Mantle (AWS SSO)</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -638,7 +680,7 @@ function ProfileSheet({
               <Input
                 id="p-model"
                 className="font-mono"
-                placeholder={format === "ollama" ? "llama3.2" : "claude-opus-4-8"}
+                placeholder={modelPlaceholder}
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
               />
@@ -658,7 +700,7 @@ function ProfileSheet({
                     variant="outline"
                     size="icon"
                     className="shrink-0"
-                    disabled={loadingModels || format === "bedrock-gateway"}
+                    disabled={loadingModels || format === "bedrock-gateway" || isAWSFormat(format)}
                     onClick={loadModels}
                     title={t("Load available models from the API")}
                   >
@@ -706,9 +748,7 @@ function ProfileSheet({
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-base-url">
-              {format === "bedrock-gateway" ? "Gateway base URL (required)" : t("Base URL (optional)")}
-            </Label>
+            <Label htmlFor="p-base-url">{baseLabel}</Label>
             <Input
               id="p-base-url"
               className="font-mono"
@@ -723,7 +763,46 @@ function ProfileSheet({
                 trimmed. Left empty, this profile uses OpenAI&apos;s public endpoint rather than your own.
               </p>
             )}
+            {isAWSFormat(format) && (
+              <p className="text-muted-foreground text-xs">
+                Leave empty to use the regional AWS endpoint automatically. Mantle models may require either the
+                <code className="mx-1 font-mono">/v1</code> or <code className="font-mono">/openai/v1</code> route shown
+                on the model card.
+              </p>
+            )}
           </div>
+
+          {isAWSFormat(format) && (
+            <div className="grid gap-4 rounded-lg border p-3 sm:grid-cols-2">
+              <div className="grid gap-2">
+                <Label htmlFor="p-aws-profile">AWS SSO profile</Label>
+                <Input
+                  id="p-aws-profile"
+                  className="font-mono"
+                  placeholder="my-sso-profile"
+                  value={awsProfile}
+                  onChange={(e) => setAWSProfile(e.target.value)}
+                  spellCheck={false}
+                />
+              </div>
+              <div className="grid gap-2">
+                <Label htmlFor="p-aws-region">AWS region</Label>
+                <Input
+                  id="p-aws-region"
+                  className="font-mono"
+                  placeholder="us-east-1"
+                  value={awsRegion}
+                  onChange={(e) => setAWSRegion(e.target.value)}
+                  spellCheck={false}
+                />
+              </div>
+              <p className="text-muted-foreground text-xs sm:col-span-2">
+                ARTEX signs requests with temporary credentials from this shared profile. Run
+                <code className="mx-1 font-mono">aws sso login --profile {awsProfile || "my-sso-profile"}</code>
+                on the ARTEX host first. No API key is stored.
+              </p>
+            </div>
+          )}
 
           {format === "bedrock-gateway" && (
             <div className="grid gap-2">
@@ -811,23 +890,25 @@ function ProfileSheet({
             </p>
           </div>
 
-          <div className="grid gap-2">
-            <Label htmlFor="p-api-key">{keyLabel}</Label>
-            <Input
-              id="p-api-key"
-              type="password"
-              placeholder={keyPlaceholder}
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              // A masked field with no autocomplete hint looks like this site's
-              // login password: password managers fill it and Save persists the
-              // wrong secret over the stored key. new-password keeps them out.
-              autoComplete="new-password"
-              spellCheck={false}
-              data-1p-ignore="true"
-              data-lpignore="true"
-            />
-          </div>
+          {!isAWSFormat(format) && (
+            <div className="grid gap-2">
+              <Label htmlFor="p-api-key">{keyLabel}</Label>
+              <Input
+                id="p-api-key"
+                type="password"
+                placeholder={keyPlaceholder}
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                // A masked field with no autocomplete hint looks like this site's
+                // login password: password managers fill it and Save persists the
+                // wrong secret over the stored key. new-password keeps them out.
+                autoComplete="new-password"
+                spellCheck={false}
+                data-1p-ignore="true"
+                data-lpignore="true"
+              />
+            </div>
+          )}
 
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="grid gap-2">
@@ -955,9 +1036,9 @@ function ProfileSheet({
                 <p className="text-muted-foreground text-xs">{MAX_TOKENS_FIELD_HINTS[format]}</p>
               </div>
               <Select
-                value={format === "openai" ? maxTokensField : NONE}
+                value={format === "openai" || isAWSFormat(format) ? maxTokensField : NONE}
                 onValueChange={setMaxTokensField}
-                disabled={format !== "openai"}
+                disabled={format !== "openai" && !isAWSFormat(format)}
               >
                 <SelectTrigger className="w-56 shrink-0">
                   <SelectValue />
@@ -1187,6 +1268,11 @@ export default function LLMPage() {
 
                     <div className="flex flex-wrap gap-x-3 gap-y-0.5 pl-6 text-muted-foreground text-xs">
                       {p.api_key_hint && <span>{p.api_key_hint}</span>}
+                      {isAWSFormat(p.format) && (
+                        <span>
+                          {p.aws_profile} · {p.aws_region}
+                        </span>
+                      )}
                       <span>{t("{rps}/s · {rpm}/min", { rps: p.rate_per_second, rpm: p.rate_per_minute })}</span>
                       {p.proxy && <span className="truncate">{t("Proxy {proxy}", { proxy: p.proxy })}</span>}
                       {p.reasoning_effort && (

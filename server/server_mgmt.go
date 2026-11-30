@@ -2190,7 +2190,13 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if stored != nil && !sameLLMRoute(p.Format, p.BaseURL, p.Proxy, stored.Format, stored.BaseURL, stored.Proxy) {
-			if strings.TrimSpace(p.APIKey) == "" {
+			candidate := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+			// Only native AWS formats may change routes without an API key: their
+			// SaveProfile path explicitly erases any credential retained from the
+			// old format. Ollama is normally keyless, but it can carry an optional
+			// bearer token; allowing a blank route change would preserve and send an
+			// old provider's key to the new Ollama endpoint.
+			if strings.TrimSpace(p.APIKey) == "" && !candidate.UsesAWSProfile() {
 				if p.Format == "bedrock-gateway" {
 					writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint or proxy")
 					return
@@ -2215,6 +2221,18 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	} else {
 		p.ClearCustomHeaders = true
+	}
+	if p.Format == "bedrock" || p.Format == "bedrock-mantle" {
+		p.AWSProfile = strings.TrimSpace(p.AWSProfile)
+		p.AWSRegion = strings.TrimSpace(p.AWSRegion)
+		if err := agent.ValidateAWSIdentity(p.AWSProfile, p.AWSRegion); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		p.APIKey = ""
+	} else {
+		p.AWSProfile = ""
+		p.AWSRegion = ""
 	}
 	p.Streaming = body.Streaming == nil || *body.Streaming
 	// Output cap: negative values are meaningless, clamp to zero (= do not send the
@@ -2249,7 +2267,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	price(body.PriceOutputPerM, &p.PriceOutputPerM, old.PriceOutputPerM)
 	price(body.PriceCacheReadPerM, &p.PriceCacheReadPerM, old.PriceCacheReadPerM)
 	price(body.PriceCacheWritePerM, &p.PriceCacheWritePerM, old.PriceCacheWritePerM)
-	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
+	if (p.Format != "openai" && p.Format != "bedrock" && p.Format != "bedrock-mantle") || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
 	// Custom User-Agent: trim and reject control characters / over-long values so a
@@ -2274,6 +2292,14 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if _, err := validate.NewProvider(); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if p.Format == "bedrock" || p.Format == "bedrock-mantle" {
+		validate := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy)
+		validate.AWSProfile, validate.AWSRegion = p.AWSProfile, p.AWSRegion
 		if _, err := validate.NewProvider(); err != nil {
 			writeErr(w, 400, err.Error())
 			return
@@ -2715,6 +2741,10 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.Provider) == "bedrock-gateway" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "enter the Bedrock model ID manually; this gateway has no model-list endpoint"})
+		return
+	}
+	if provider := strings.TrimSpace(req.Provider); provider == "bedrock" || provider == "bedrock-mantle" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "enter the Bedrock model or inference profile ID manually"})
 		return
 	}
 	var storedProfile *db.LLMProfile

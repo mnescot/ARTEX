@@ -645,6 +645,8 @@ type LLMProfileDTO struct {
 	Proxy           string  `json:"proxy,omitempty"` // masked: the placeholder when set
 	ProxySet        bool    `json:"proxy_set"`
 	Model           string  `json:"model"`
+	AWSProfile      string  `json:"aws_profile,omitempty"`
+	AWSRegion       string  `json:"aws_region,omitempty"`
 	APIKeyHint      string  `json:"api_key_hint,omitempty"`
 	RatePerSecond   float64 `json:"rate_per_second"`
 	RatePerMinute   float64 `json:"rate_per_minute"`
@@ -690,6 +692,8 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		Proxy:            maskedSecret(p.Proxy),
 		ProxySet:         p.Proxy != "",
 		Model:            p.Model,
+		AWSProfile:       p.AWSProfile,
+		AWSRegion:        p.AWSRegion,
 		APIKeyHint:       p.APIKeyHint,
 		RatePerSecond:    p.RatePerSecond,
 		RatePerMinute:    p.RatePerMinute,

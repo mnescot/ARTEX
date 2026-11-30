@@ -1174,10 +1174,12 @@ export interface NotificationDelivery {
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "bedrock-gateway";
+  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "bedrock-gateway" | "bedrock" | "bedrock-mantle";
   base_url?: string;
   proxy?: string;
   model: string;
+  aws_profile?: string;
+  aws_region?: string;
   api_key_hint?: string;
   rate_per_second: number;
   rate_per_minute: number;
