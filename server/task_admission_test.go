@@ -640,6 +640,22 @@ func TestTaskLLMResolutionPrefersAgentBindingOverTaskChain(t *testing.T) {
 	}
 }
 
+func TestResolutionFromProfileAcceptsAWSProfileAuthentication(t *testing.T) {
+	const profileID int64 = 8181
+	s := &Server{provByProfile: map[int64]*provEntry{profileID: {}}}
+	for _, format := range []string{"bedrock", "bedrock-mantle"} {
+		t.Run(format, func(t *testing.T) {
+			got := s.resolutionFromProfile(&db.LLMProfile{
+				ID: profileID, Name: "aws-sso", Format: format, Model: "test.model",
+				AWSProfile: "security-sso", AWSRegion: "us-east-1",
+			}, "task_chain")
+			if !got.Available || got.ProfileID == nil || *got.ProfileID != profileID {
+				t.Fatalf("resolution=%+v, want available AWS-profile provider", got)
+			}
+		})
+	}
+}
+
 func TestTaskLLMResolutionReportsDatabaseFailure(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

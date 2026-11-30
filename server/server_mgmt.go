@@ -2191,7 +2191,12 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		if stored != nil && !sameLLMRoute(p.Format, p.BaseURL, p.Proxy, stored.Format, stored.BaseURL, stored.Proxy) {
 			candidate := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
-			if strings.TrimSpace(p.APIKey) == "" && candidate.NeedsAPIKey() {
+			// Only native AWS formats may change routes without an API key: their
+			// SaveProfile path explicitly erases any credential retained from the
+			// old format. Ollama is normally keyless, but it can carry an optional
+			// bearer token; allowing a blank route change would preserve and send an
+			// old provider's key to the new Ollama endpoint.
+			if strings.TrimSpace(p.APIKey) == "" && !candidate.UsesAWSProfile() {
 				if p.Format == "bedrock-gateway" {
 					writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint or proxy")
 					return
