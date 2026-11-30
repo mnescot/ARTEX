@@ -1,0 +1,9 @@
+# Optional overlay for native Amazon Bedrock profiles authenticated by an AWS
+# IAM Identity Center (SSO) login. Set ARTEX_AWS_CONFIG_DIR to the host's .aws
+# directory, run `aws sso login --profile <name>` on the host, then include this
+# file in the compose command. The mount is read-only; renew expired logins on
+# the host.
+services:
+  artex:
+    volumes:
+      - ${ARTEX_AWS_CONFIG_DIR:?Set ARTEX_AWS_CONFIG_DIR to the absolute path of the host .aws directory}:/root/.aws:ro

@@ -57,6 +57,8 @@ services:
       ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
       ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
       ARTEX_LLM_PROXY: ${ARTEX_LLM_PROXY:-}
+      ARTEX_LLM_AWS_PROFILE: ${ARTEX_LLM_AWS_PROFILE:-}
+      ARTEX_LLM_AWS_REGION: ${ARTEX_LLM_AWS_REGION:-}
       # Exact host:port list the model-list fetch may reach on private addresses
       # (e.g. host.docker.internal:11434 for Ollama).
       ARTEX_LLM_PRIVATE_ENDPOINTS: ${ARTEX_LLM_PRIVATE_ENDPOINTS:-}

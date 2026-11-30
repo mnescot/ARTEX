@@ -1175,6 +1175,8 @@ export const api = {
       base_url: string;
       proxy?: string;
       key_set: boolean;
+      aws_profile?: string;
+      aws_region?: string;
       rate_per_second?: number;
       rate_per_minute?: number;
       context_window_k?: number;
@@ -1190,7 +1192,21 @@ export const api = {
     rate_per_minute = 0,
     proxy = "",
     context_window_k = 0,
-  ) => post("/llm", { provider, model, base_url, proxy, api_key, rate_per_second, rate_per_minute, context_window_k }),
+    aws_profile = "",
+    aws_region = "",
+  ) =>
+    post("/llm", {
+      provider,
+      model,
+      base_url,
+      proxy,
+      api_key,
+      rate_per_second,
+      rate_per_minute,
+      context_window_k,
+      aws_profile,
+      aws_region,
+    }),
   testLLM: (
     provider: string,
     model: string,
@@ -1205,6 +1221,8 @@ export const api = {
     user_agent = "", // non-empty = the test overrides the User-Agent header with this value
     custom_headers = "",
     max_tokens_field?: string, // ""=max_tokens | "max_completion_tokens"; omitted = the stored profile's choice
+    aws_profile = "",
+    aws_region = "",
   ) =>
     // reply = the model's actual reply (truncated); the backend marks a profile that replies with nothing as failed
     post<{ ok: boolean; error?: string; latency_ms?: number; model?: string; reply?: string }>("/llm/test", {
@@ -1221,6 +1239,8 @@ export const api = {
       user_agent,
       custom_headers,
       max_tokens_field,
+      aws_profile,
+      aws_region,
     }),
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
@@ -1231,6 +1251,8 @@ export const api = {
     base_url?: string;
     proxy?: string;
     api_key?: string; // blank on update keeps the existing key
+    aws_profile?: string; // named shared AWS config/SSO profile for native Bedrock formats
+    aws_region?: string; // SigV4 signing region for native Bedrock formats
     rate_per_second?: number;
     rate_per_minute?: number;
     context_window_k?: number;

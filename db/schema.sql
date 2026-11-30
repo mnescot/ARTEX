@@ -370,10 +370,14 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,
-    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway')),
+    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway','bedrock','bedrock-mantle')),
     base_url         TEXT,
     proxy            TEXT,
     model            TEXT NOT NULL,
+    -- Native Bedrock formats authenticate with a named shared AWS profile
+    -- (including IAM Identity Center / SSO profiles) and never store API keys.
+    aws_profile      TEXT NOT NULL DEFAULT '',
+    aws_region       TEXT NOT NULL DEFAULT '',
     api_key          TEXT,
     api_key_hint     TEXT,
     rate_per_second  DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -431,7 +435,10 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS streaming    BOOLEAN NOT NULL 
 -- Runs at every startup, idempotent: drop the old CHECK first, then create the current format CHECK.
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_format_check
-    CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway'));
+    CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway','bedrock','bedrock-mantle'));
+
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS aws_profile TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS aws_region  TEXT NOT NULL DEFAULT '';
 
 -- Output cap and its field name; backfills old databases. Defaults 0 / '' = send no cap and keep the max_tokens field name;
 -- old configs behave exactly as before.

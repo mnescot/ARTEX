@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-// TestPoolProfilesOrder pins the failover chain query: keyless profiles can't
-// serve a request and excluded ones aren't fallback targets, so neither belongs
-// in the chain; the rest come back by priority, highest first.
+// TestPoolProfilesOrder pins the failover chain query: keyless API profiles
+// can't serve a request and excluded ones aren't fallback targets, while native
+// Bedrock profiles are usable through their AWS SSO selector without an API key.
 // Deliberately does NOT touch is_default — flipping the active profile would be a
 // side effect on the shared dev database.
 func TestPoolProfilesOrder(t *testing.T) {
@@ -39,6 +39,14 @@ func TestPoolProfilesOrder(t *testing.T) {
 	}
 	lo := mk("t-pool-lo", 1, false, "k1")
 	hi := mk("t-pool-hi", 9, false, "k2")
+	aws, err := d.SaveProfile(&LLMProfile{
+		Name: "t-pool-aws" + sfx, Format: "bedrock", Model: "global.test.model",
+		AWSProfile: "security-sso", AWSRegion: "us-east-1", Priority: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { deleteTestProfile(t, d, aws) })
 	mk("t-pool-excluded", 99, true, "k3") // excluded despite the top priority
 	mk("t-pool-nokey", 50, false, "")     // no key → cannot serve anything
 
@@ -49,7 +57,7 @@ func TestPoolProfilesOrder(t *testing.T) {
 	var got []int64
 	for _, p := range chain {
 		switch p.Name {
-		case "t-pool-lo" + sfx, "t-pool-hi" + sfx:
+		case "t-pool-lo" + sfx, "t-pool-hi" + sfx, "t-pool-aws" + sfx:
 			got = append(got, p.ID)
 		case "t-pool-excluded" + sfx:
 			t.Fatal("pool_exclude profile entered the failover chain")
@@ -57,8 +65,44 @@ func TestPoolProfilesOrder(t *testing.T) {
 			t.Fatal("keyless profile entered the failover chain")
 		}
 	}
-	if len(got) != 2 || got[0] != hi || got[1] != lo {
-		t.Fatalf("chain order = %v, want [hi=%d lo=%d]", got, hi, lo)
+	if len(got) != 3 || got[0] != hi || got[1] != aws || got[2] != lo {
+		t.Fatalf("chain order = %v, want [hi=%d aws=%d lo=%d]", got, hi, aws, lo)
+	}
+}
+
+func TestBedrockAWSProfileRoundTripAndClearsOldAPIKey(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	defer d.Close()
+	id, err := d.SaveProfile(&LLMProfile{
+		Name:   fmt.Sprintf("t-bedrock-sso-%d", time.Now().UnixNano()),
+		Format: "openai", Model: "old-model", APIKey: "old-secret-key",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deleteTestProfile(t, d, id)
+	if _, err := d.SaveProfile(&LLMProfile{
+		ID: id, Name: fmt.Sprintf("t-bedrock-sso-%d", id), Format: "bedrock-mantle", Model: "openai.test-model",
+		AWSProfile: " security-sso ", AWSRegion: " us-east-1 ",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := d.ProfileByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawKey, rawHint string
+	if err := d.QueryRow(`SELECT COALESCE(api_key,''),COALESCE(api_key_hint,'') FROM llm_profiles WHERE id=$1`, id).Scan(&rawKey, &rawHint); err != nil {
+		t.Fatal(err)
+	}
+	if p.APIKey != "" || rawKey != "" || rawHint != "" {
+		t.Fatal("switching to AWS authentication retained the old API credential")
+	}
+	if p.AWSProfile != "security-sso" || p.AWSRegion != "us-east-1" {
+		t.Fatalf("AWS selector did not round-trip: profile=%q region=%q", p.AWSProfile, p.AWSRegion)
 	}
 }
 

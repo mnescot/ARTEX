@@ -462,6 +462,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 		return agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	cfg.AWSProfile, cfg.AWSRegion = p.AWSProfile, p.AWSRegion
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -472,8 +473,11 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.UserAgent = p.UserAgent
 	cfg.CustomHeaders = p.CustomHeaders
 	s.applyProfileRetry(&cfg, p)
-	// Ollama profiles run keyless (local server); the other formats need a key.
+	// Ollama profiles run keyless; native Bedrock profiles use AWS SigV4.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
+		return cfg, false
+	}
+	if cfg.UsesAWSProfile() && agent.ValidateAWSIdentity(cfg.AWSProfile, cfg.AWSRegion) != nil {
 		return cfg, false
 	}
 	s.cfgMu.Lock()
@@ -520,6 +524,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	}
 	newID, err := s.m.pg.SaveProfile(&db.LLMProfile{
 		ID: id, Name: "default", Format: format, Model: cfg.Model, BaseURL: cfg.BaseURL, Proxy: cfg.Proxy,
+		AWSProfile: cfg.AWSProfile, AWSRegion: cfg.AWSRegion,
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
@@ -649,6 +654,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 		return agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	cfg.AWSProfile, cfg.AWSRegion = p.AWSProfile, p.AWSRegion
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -660,6 +666,9 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.CustomHeaders = p.CustomHeaders
 	s.applyProfileRetry(&cfg, p)
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
+		return cfg, false
+	}
+	if cfg.UsesAWSProfile() && agent.ValidateAWSIdentity(cfg.AWSProfile, cfg.AWSRegion) != nil {
 		return cfg, false
 	}
 	return cfg, true
@@ -1532,6 +1541,8 @@ func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 		"proxy":            maskedSecret(s.llmCfg.Proxy),
 		"proxy_set":        s.llmCfg.Proxy != "",
 		"key_set":          s.llmCfg.APIKey != "",
+		"aws_profile":      s.llmCfg.AWSProfile,
+		"aws_region":       s.llmCfg.AWSRegion,
 		"rate_per_second":  s.llmCfg.RatePerSecond,
 		"rate_per_minute":  s.llmCfg.RatePerMinute,
 		"context_window_k": s.llmCfg.ContextWindowK,
@@ -1540,7 +1551,8 @@ func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// setLLM configures the LLM at runtime. A blank api_key keeps the existing key.
+// setLLM configures the LLM at runtime. A blank api_key keeps the existing key
+// for API-key formats; native Bedrock formats use their AWS profile selectors.
 func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Provider        string  `json:"provider"`
@@ -1554,6 +1566,8 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		ThinkingType    string  `json:"thinking_type"`
 		ReasoningEffort string  `json:"reasoning_effort"`
 		CustomHeaders   string  `json:"custom_headers"`
+		AWSProfile      string  `json:"aws_profile"`
+		AWSRegion       string  `json:"aws_region"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1565,6 +1579,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.Unlock()
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
+	cfg.AWSProfile, cfg.AWSRegion = strings.TrimSpace(req.AWSProfile), strings.TrimSpace(req.AWSRegion)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
@@ -1587,7 +1602,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.cfgMu.Unlock()
-	// Keyless formats (Ollama) need no key; the others keep/require one.
+	// Keyless and AWS-profile formats need no API key; the others keep/require one.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		writeErr(w, 400, "api_key required")
 		return
@@ -1629,6 +1644,8 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		SessionHeaderKey string `json:"session_header_key"` // non-empty = the test also sends this custom session header, with a one-off random session id as the value
 		UserAgent        string `json:"user_agent"`         // non-empty = the test overrides the User-Agent header with this value (mirrors production)
 		CustomHeaders    string `json:"custom_headers"`
+		AWSProfile       string `json:"aws_profile"`
+		AWSRegion        string `json:"aws_region"`
 		// Which request key carries the output cap (openai format only): "" = max_tokens,
 		// "max_completion_tokens" = the newer key. Omitted (nil) = the stored profile's choice.
 		MaxTokensField *string `json:"max_tokens_field"`
@@ -1679,8 +1696,15 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.ReasoningEffort) == "" {
 			req.ReasoningEffort = stored.ReasoningEffort
 		}
+		if strings.TrimSpace(req.AWSProfile) == "" {
+			req.AWSProfile = stored.AWSProfile
+		}
+		if strings.TrimSpace(req.AWSRegion) == "" {
+			req.AWSRegion = stored.AWSRegion
+		}
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
+	cfg.AWSProfile, cfg.AWSRegion = strings.TrimSpace(req.AWSProfile), strings.TrimSpace(req.AWSRegion)
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
@@ -1699,7 +1723,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	} else if stored != nil {
 		cfg.MaxTokensField = stored.MaxTokensField
 	}
-	if cfg.Format != llm.FormatOpenAI || cfg.MaxTokensField != llm.MaxTokensFieldCompletion {
+	if (cfg.Format != llm.FormatOpenAI && !cfg.UsesAWSProfile()) || cfg.MaxTokensField != llm.MaxTokensFieldCompletion {
 		cfg.MaxTokensField = ""
 	}
 	// The custom session header name follows that profile too: when non-empty, the test request also sends it (value is a one-off random session id,
@@ -1733,7 +1757,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Keyless formats (Ollama) skip the key resolution entirely.
+	// Keyless and AWS-profile formats skip API-key resolution entirely.
 	if cfg.NeedsAPIKey() {
 		// API key resolution precedence: form input > the named profile's stored key > the global config's key.
 		// A stored profile's key is never sent back to the browser, so the form is empty when testing a stored profile and the key comes from the DB.

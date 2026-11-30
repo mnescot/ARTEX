@@ -321,7 +321,7 @@ worker remains confined to the intent it claimed.
 
 ### Platform
 
-- **LLM profiles with failover**: Anthropic, OpenAI, OpenAI-compatible relays and keyless Ollama;
+- **LLM profiles with failover**: Anthropic, OpenAI, native Amazon Bedrock and Bedrock Mantle through AWS SSO, OpenAI-compatible relays and keyless Ollama;
   multiple profiles per task with automatic failover.
 - **Token accounting**: per-task and per-session usage, cache reads/writes, and an LLM record view
   for every call.
@@ -340,8 +340,8 @@ worker remains confined to the intent it claimed.
 
 ## Installation
 
-> Requires **PostgreSQL**; exploration requires an **LLM** (`ANTHROPIC_API_KEY` or
-> `OPENAI_API_KEY`, also configurable in the UI).
+> Requires **PostgreSQL**; exploration requires an **LLM** (an API key, local Ollama,
+> or an AWS SSO profile for Amazon Bedrock, configurable in the UI).
 
 ### Option 1: one-click install script (recommended)
 
@@ -602,8 +602,9 @@ runtime supports it.
 **LLM**: `export ANTHROPIC_API_KEY=sk-...` (or `OPENAI_API_KEY`), or configure it in the UI's
 "LLM Configuration" page, which can also add a local Ollama server as a keyless provider (format
 "Ollama", default base URL `http://127.0.0.1:11434/v1`). Optional:
-`ARTEX_LLM_PROVIDER` (`anthropic | openai | openai-responses | ollama | bedrock-gateway`), `ARTEX_LLM_MODEL`,
-`ARTEX_LLM_BASE_URL`, `ARTEX_LLM_PROXY`.
+`ARTEX_LLM_PROVIDER` (`anthropic | openai | openai-responses | ollama | bedrock | bedrock-mantle | bedrock-gateway`), `ARTEX_LLM_MODEL`,
+`ARTEX_LLM_BASE_URL`, `ARTEX_LLM_PROXY`. Native Bedrock formats also use
+`ARTEX_LLM_AWS_PROFILE` and `ARTEX_LLM_AWS_REGION`.
 
 **Base URL gotcha**: for the Anthropic format, enter the host **without** `/v1` (for example
 `https://api.anthropic.com`); ARTEX appends `/v1/messages`. OpenAI-format providers append
@@ -617,6 +618,47 @@ root, paste the key, then click the **↻** button next to *Model* to load the p
 catalog (`GET /v1/models`) and pick a model; models the provider adds later appear on the
 next refresh. For example, [NotHoly](https://notholy.com) (offensive-security models) uses
 base URL `https://api.notholy.com/v1` with an API key from its console.
+
+**Amazon Bedrock with AWS SSO**: run `aws sso login --profile <name>` as the OS user
+that runs ARTEX, then create an LLM profile in **System → LLM** using either
+**Amazon Bedrock (AWS SSO)** or **Bedrock Mantle (AWS SSO)**. Enter the shared AWS
+profile name, Region, and model/inference-profile ID. ARTEX uses the AWS SDK shared
+configuration provider and signs every inference request with SigV4; it does not
+ask for or store an API key, access key, secret key, or session token. Temporary
+role credentials are refreshed through the cached SSO login.
+
+- **Amazon Bedrock** uses the recommended `bedrock-runtime` OpenAI-compatible
+  endpoint. The default base URL is
+  `https://bedrock-runtime.<region>.amazonaws.com/openai/v1`. The role needs
+  `bedrock:InvokeModel` and, for streaming, `bedrock:InvokeModelWithResponseStream`.
+- **Bedrock Mantle** is available for Mantle-only models or capabilities. The
+  default is `https://bedrock-mantle.<region>.api.aws/v1`; models whose AWS model
+  card specifies `/openai/v1` can use that path as the optional base URL. The role
+  needs `bedrock-mantle:CreateInference`.
+
+ARTEX accepts only the official regional host and documented OpenAI-compatible path
+for these providers, refuses redirects, and signs only the configured
+`/chat/completions` route. Enter model IDs manually: `bedrock-runtime` does not expose
+the OpenAI `GET /models` operation, and the UI deliberately uses the same explicit
+workflow for both AWS formats. See the AWS documentation for
+[endpoint selection](https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html),
+[Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html),
+and [inference IAM permissions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference.html).
+
+For Docker, expose the host's AWS config and SSO cache to the server container with
+the optional read-only overlay (use an absolute path and keep the directory/files
+accessible only to your account):
+
+```bash
+aws sso login --profile security-sso
+export ARTEX_AWS_CONFIG_DIR="$HOME/.aws"
+docker compose -f docker-compose.yml -f docker-compose.aws-sso.yml up -d --build
+```
+
+The GHCR deployment can use the same overlay by replacing `docker-compose.yml` with
+`docker-compose.ghcr.yml`. The agent execution user has a separate home directory;
+the mounted `/root/.aws` directory is for the ARTEX server only. Because it is mounted
+read-only, renew an expired SSO login on the host with `aws sso login`.
 
 **Bedrock gateway**: select **Bedrock gateway** in System → LLM for a gateway that
 exposes the Bedrock `InvokeModel` and `InvokeModelWithResponseStream` paths and accepts
@@ -636,7 +678,8 @@ gateway format does not have a model-list operation. The token and custom header
 values are encrypted in the database and are write-only in the UI. Editing the
 gateway URL requires re-entering the token, so saved credentials cannot be sent
 to a different host by changing the URL. This format is for bearer-authenticated
-gateways; direct AWS Bedrock with SigV4 credentials is not supported.
+gateways. For direct AWS Bedrock with SigV4 and an SSO profile, use one of the two
+native formats above.
 
 For environment-based setup, set `ARTEX_LLM_PROVIDER=bedrock-gateway`,
 `ARTEX_LLM_BASE_URL`, `ARTEX_LLM_MODEL`, and `ARTEX_LLM_API_KEY`. Optional

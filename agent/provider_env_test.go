@@ -52,3 +52,24 @@ func TestBedrockGatewayEnvDoesNotInheritPublicProviderKey(t *testing.T) {
 		t.Fatal("gateway environment was not resolved")
 	}
 }
+
+func TestBedrockEnvUsesNamedAWSProfileWithoutAPIKey(t *testing.T) {
+	for _, provider := range []string{"bedrock", "bedrock-mantle"} {
+		t.Run(provider, func(t *testing.T) {
+			t.Setenv("ARTEX_LLM_PROVIDER", provider)
+			t.Setenv("ARTEX_LLM_MODEL", "test.model")
+			t.Setenv("ARTEX_LLM_BASE_URL", "")
+			t.Setenv("ARTEX_LLM_AWS_PROFILE", "security-sso")
+			t.Setenv("ARTEX_LLM_AWS_REGION", "us-east-1")
+			t.Setenv("ANTHROPIC_API_KEY", "must-not-be-used")
+			t.Setenv("OPENAI_API_KEY", "must-not-be-used")
+			c, ok := FromEnv()
+			if !ok || !c.UsesAWSProfile() || c.NeedsAPIKey() || c.APIKey != "" {
+				t.Fatalf("AWS profile provider not resolved safely: ok=%v config=%+v", ok, c)
+			}
+			if c.AWSProfile != "security-sso" || c.AWSRegion != "us-east-1" {
+				t.Fatalf("AWS selector mismatch: profile=%q region=%q", c.AWSProfile, c.AWSRegion)
+			}
+		})
+	}
+}

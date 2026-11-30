@@ -39,6 +39,13 @@ type Config struct {
 	BaseURL string
 	APIKey  string
 	Model   string
+	// AWSProfile and AWSRegion select the shared AWS configuration profile and
+	// signing region for the native Bedrock providers. The profile may be an AWS
+	// IAM Identity Center (SSO) profile populated by `aws sso login`; ARTEX never
+	// stores an access key, secret key, session token, or Bedrock API key for
+	// these formats.
+	AWSProfile string
+	AWSRegion  string
 	// Proxy routes all LLM requests through the given proxy URL (http/https/socks5,
 	// optionally with user:pass@ credentials). Empty means direct — it does NOT
 	// fall back to the standard *_PROXY environment variables.
@@ -146,6 +153,8 @@ const (
 // OpenAI's public endpoint).
 const FormatOllama llm.Format = "ollama"
 const FormatBedrockGateway llm.Format = "bedrock-gateway"
+const FormatBedrock llm.Format = "bedrock"
+const FormatBedrockMantle llm.Format = "bedrock-mantle"
 
 // DefaultOllamaBaseURL is the base of Ollama's OpenAI-compatible endpoint the
 // provider appends /chat/completions to. Must never end up empty: with an
@@ -175,9 +184,15 @@ func normalizeOllamaBaseURL(raw string) string {
 	return b
 }
 
+// UsesAWSProfile reports whether requests are authenticated with AWS SigV4
+// credentials resolved from a shared profile instead of an API key.
+func (c Config) UsesAWSProfile() bool {
+	return c.Format == FormatBedrock || c.Format == FormatBedrockMantle
+}
+
 // NeedsAPIKey reports whether this provider format requires an API key to be
-// usable. Ollama (local server) is keyless; every cloud format needs one.
-func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama }
+// usable. Ollama is keyless, while the native Bedrock formats use AWS SigV4.
+func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama && !c.UsesAWSProfile() }
 
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
@@ -224,10 +239,11 @@ func compactionConfig(windowTokens int) *compaction.Config {
 
 // FromEnv resolves the LLM provider config:
 //
-//	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|ollama (default: inferred from keys)
+//	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|ollama|bedrock|bedrock-mantle (default: inferred from keys)
 //	ARTEX_LLM_MODEL    = model id        (default: per provider)
 //	ARTEX_LLM_BASE_URL = endpoint        (optional; ollama defaults to localhost:11434/v1)
 //	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
+//	ARTEX_LLM_AWS_PROFILE / ARTEX_LLM_AWS_REGION = shared SSO profile and signing region
 //	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials (unused for ollama)
 func FromEnv() (Config, bool) {
 	// Case- and space-insensitive: "Ollama" used to miss every case below and
@@ -285,6 +301,26 @@ func FromEnv() (Config, bool) {
 		if c.BaseURL == "" || c.Model == "" {
 			return Config{}, false
 		}
+	case "bedrock", "bedrock-mantle":
+		if prov == "bedrock" {
+			c.Format = FormatBedrock
+		} else {
+			c.Format = FormatBedrockMantle
+		}
+		c.AWSProfile = strings.TrimSpace(os.Getenv("ARTEX_LLM_AWS_PROFILE"))
+		c.AWSRegion = strings.TrimSpace(os.Getenv("ARTEX_LLM_AWS_REGION"))
+		if c.AWSProfile == "" {
+			c.AWSProfile = strings.TrimSpace(os.Getenv("AWS_PROFILE"))
+		}
+		if c.AWSRegion == "" {
+			c.AWSRegion = strings.TrimSpace(os.Getenv("AWS_REGION"))
+		}
+		if c.AWSRegion == "" {
+			c.AWSRegion = strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION"))
+		}
+		if c.Model == "" || c.AWSProfile == "" || c.AWSRegion == "" {
+			return Config{}, false
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		c.APIKey = anthKey
@@ -340,6 +376,12 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		c.Format = FormatBedrockGateway
 		// No public-provider defaults: an absent URL, model or token fails closed.
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(c.BaseURL, "/invoke-with-response-stream"), "/invoke"), "/")
+	case "bedrock":
+		c.Format = FormatBedrock
+		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/chat/completions"), "/")
+	case "bedrock-mantle":
+		c.Format = FormatBedrockMantle
+		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/chat/completions"), "/")
 	default:
 		c.Format = llm.FormatAnthropic
 		// provider appends "/v1/messages".
@@ -361,8 +403,7 @@ func isFalsy(s string) bool {
 	return false
 }
 
-// Provider returns the short provider name
-// ("anthropic"/"openai"/"openai-responses"/"ollama").
+// Provider returns the short provider name used by the API and database.
 func (c Config) Provider() string {
 	switch c.Format {
 	case llm.FormatOpenAI:
@@ -373,6 +414,10 @@ func (c Config) Provider() string {
 		return "ollama"
 	case FormatBedrockGateway:
 		return "bedrock-gateway"
+	case FormatBedrock:
+		return "bedrock"
+	case FormatBedrockMantle:
+		return "bedrock-mantle"
 	}
 	return "anthropic"
 }
@@ -412,6 +457,16 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		qt.base = &bedrockGatewayTransport{base: qt.base, baseURL: baseURL, token: apiKey, model: c.Model, headers: headers}
 		client.Transport = qt
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	if c.UsesAWSProfile() {
+		baseURL, err = c.configureAWSProvider(client)
+		if err != nil {
+			return nil, err
+		}
+		wireFormat = llm.FormatOpenAI
+		// Norma requires a non-empty OpenAI-format key. The signing transport
+		// removes this placeholder Authorization header before applying SigV4.
+		apiKey = awsSigV4PlaceholderKey
 	}
 	lc := llm.Config{
 		Format:     wireFormat,
